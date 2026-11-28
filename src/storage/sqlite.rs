@@ -7157,6 +7157,17 @@ impl FrankenStorage {
             .with_context(|| "listing conversations")
     }
 
+    /// Count messages in a single conversation without loading message bodies.
+    pub fn count_messages_for_conversation(&self, conversation_id: i64) -> Result<i64> {
+        self.conn
+            .query_row_map(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1",
+                fparams![conversation_id],
+                |row| row.get_typed(0),
+            )
+            .with_context(|| format!("counting messages for conversation {conversation_id}"))
+    }
+
     /// Build lookup maps for agents and workspaces to avoid JOINs in
     /// paged conversation queries.  Both tables are tiny (tens of rows)
     /// so this is effectively free.

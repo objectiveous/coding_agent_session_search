@@ -104,6 +104,31 @@ pub struct TimeFilter {
     pub before_ms: Option<i64>,
 }
 
+/// Lightweight metadata summary of an indexed conversation, without message bodies.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SessionSummary {
+    pub id: i64,
+    pub source_id: String,
+    pub agent_slug: String,
+    pub workspace_path: Option<String>,
+    pub title: Option<String>,
+    pub started_at_ms: Option<i64>,
+    pub ended_at_ms: Option<i64>,
+    pub message_count: i64,
+    pub approx_tokens: Option<i64>,
+    pub source_path: String,
+}
+
+/// Filter and pagination options for `CassEngine::list_sessions`.
+#[derive(Debug, Clone, Default, uniffi::Record)]
+pub struct SessionFilter {
+    pub workspace_path: Option<String>,
+    pub agent_slug: Option<String>,
+    pub time_filter: Option<TimeFilter>,
+    pub limit: u32,
+    pub offset: u32,
+}
+
 /// Polled snapshot of an in-flight (or finished) indexing run.
 ///
 /// cass's progress model is poll-based: an `Arc<IndexingProgress>` shared

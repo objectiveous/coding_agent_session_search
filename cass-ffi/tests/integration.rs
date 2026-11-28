@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::Path;
 
-use cass_ffi::{CassEngine, SearchOpts};
+use cass_ffi::{CassEngine, SearchOpts, SessionFilter, TimeFilter};
 
 fn current_thread_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -202,5 +202,261 @@ fn list_workspaces_after_close_returns_engine_closed() {
     let err = runtime
         .block_on(engine.list_workspaces())
         .expect_err("list_workspaces after close must fail");
+    assert_eq!(err.kind(), "engine-closed", "got: {:?}", err);
+}
+
+#[test]
+fn list_sessions_returns_all_fixture_sessions_with_metadata() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    copy_fixture_to(tmp.path());
+
+    let engine = CassEngine::open(tmp.path().to_string_lossy().into_owned()).expect("open");
+    let runtime = current_thread_runtime();
+    let sessions = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: None,
+            agent_slug: None,
+            time_filter: None,
+            limit: 10,
+            offset: 0,
+        }))
+        .expect("list_sessions should succeed");
+
+    assert_eq!(sessions.len(), 2, "demo fixture has 2 conversations");
+    // Ordered by started_at DESC: conversation 2 (1764621401399) then conversation 1 (1764619673394).
+    assert_eq!(sessions[0].id, 2);
+    assert_eq!(sessions[0].source_id, "local");
+    assert_eq!(sessions[0].agent_slug, "aider");
+    assert_eq!(
+        sessions[0].workspace_path.as_deref(),
+        Some("/data/projects/coding_agent_session_search/tests/fixtures/aider")
+    );
+    assert_eq!(sessions[0].started_at_ms, Some(1764621401399));
+    assert_eq!(sessions[0].ended_at_ms, Some(1764621401399));
+    assert_eq!(sessions[0].message_count, 4);
+    assert!(!sessions[0].source_path.is_empty());
+
+    assert_eq!(sessions[1].id, 1);
+    assert_eq!(
+        sessions[1].workspace_path.as_deref(),
+        Some("/data/projects/coding_agent_session_search")
+    );
+    assert_eq!(sessions[1].started_at_ms, Some(1764619673394));
+    assert_eq!(sessions[1].message_count, 2);
+}
+
+#[test]
+fn list_sessions_filters_by_workspace_path() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    copy_fixture_to(tmp.path());
+
+    let engine = CassEngine::open(tmp.path().to_string_lossy().into_owned()).expect("open");
+    let runtime = current_thread_runtime();
+
+    let root_ws = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: Some("/data/projects/coding_agent_session_search".to_string()),
+            agent_slug: None,
+            time_filter: None,
+            limit: 10,
+            offset: 0,
+        }))
+        .expect("list_sessions root workspace");
+    assert_eq!(root_ws.len(), 1);
+    assert_eq!(root_ws[0].id, 1);
+
+    // Trailing slash normalizes to the same workspace path.
+    let root_ws_slash = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: Some("/data/projects/coding_agent_session_search/".to_string()),
+            agent_slug: None,
+            time_filter: None,
+            limit: 10,
+            offset: 0,
+        }))
+        .expect("list_sessions root workspace with trailing slash");
+    assert_eq!(root_ws_slash.len(), 1);
+    assert_eq!(root_ws_slash[0].id, 1);
+
+    let aider_ws = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: Some(
+                "/data/projects/coding_agent_session_search/tests/fixtures/aider".to_string(),
+            ),
+            agent_slug: None,
+            time_filter: None,
+            limit: 10,
+            offset: 0,
+        }))
+        .expect("list_sessions aider workspace");
+    assert_eq!(aider_ws.len(), 1);
+    assert_eq!(aider_ws[0].id, 2);
+
+    let missing_ws = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: Some("/nonexistent/workspace".to_string()),
+            agent_slug: None,
+            time_filter: None,
+            limit: 10,
+            offset: 0,
+        }))
+        .expect("list_sessions missing workspace");
+    assert!(missing_ws.is_empty());
+}
+
+#[test]
+fn list_sessions_filters_by_after_ms_and_before_ms() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    copy_fixture_to(tmp.path());
+
+    let engine = CassEngine::open(tmp.path().to_string_lossy().into_owned()).expect("open");
+    let runtime = current_thread_runtime();
+
+    // Midpoint between conversation 1 (1764619673394) and conversation 2 (1764621401399).
+    let midpoint = 1764620000000;
+
+    let only_newer = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: None,
+            agent_slug: None,
+            time_filter: Some(TimeFilter {
+                after_ms: Some(midpoint),
+                before_ms: None,
+            }),
+            limit: 10,
+            offset: 0,
+        }))
+        .expect("list_sessions after midpoint");
+    assert_eq!(only_newer.len(), 1);
+    assert_eq!(only_newer[0].id, 2);
+
+    let only_older = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: None,
+            agent_slug: None,
+            time_filter: Some(TimeFilter {
+                after_ms: None,
+                before_ms: Some(midpoint),
+            }),
+            limit: 10,
+            offset: 0,
+        }))
+        .expect("list_sessions before midpoint");
+    assert_eq!(only_older.len(), 1);
+    assert_eq!(only_older[0].id, 1);
+
+    let inclusive_both = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: None,
+            agent_slug: None,
+            time_filter: Some(TimeFilter {
+                after_ms: Some(1764619673394),
+                before_ms: Some(1764621401399),
+            }),
+            limit: 10,
+            offset: 0,
+        }))
+        .expect("list_sessions inclusive window");
+    assert_eq!(inclusive_both.len(), 2);
+
+    let empty_future = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: None,
+            agent_slug: None,
+            time_filter: Some(TimeFilter {
+                after_ms: Some(1764621401400),
+                before_ms: None,
+            }),
+            limit: 10,
+            offset: 0,
+        }))
+        .expect("list_sessions future window");
+    assert!(empty_future.is_empty());
+}
+
+#[test]
+fn list_sessions_filters_by_agent_slug_and_paginates() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    copy_fixture_to(tmp.path());
+
+    let engine = CassEngine::open(tmp.path().to_string_lossy().into_owned()).expect("open");
+    let runtime = current_thread_runtime();
+
+    let by_agent = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: None,
+            agent_slug: Some("aider".to_string()),
+            time_filter: None,
+            limit: 10,
+            offset: 0,
+        }))
+        .expect("list_sessions by agent");
+    assert_eq!(by_agent.len(), 2);
+
+    let wrong_agent = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: None,
+            agent_slug: Some("claude_code".to_string()),
+            time_filter: None,
+            limit: 10,
+            offset: 0,
+        }))
+        .expect("list_sessions wrong agent");
+    assert!(wrong_agent.is_empty());
+
+    let page_one = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: None,
+            agent_slug: None,
+            time_filter: None,
+            limit: 1,
+            offset: 0,
+        }))
+        .expect("page 1");
+    assert_eq!(page_one.len(), 1);
+    assert_eq!(page_one[0].id, 2);
+
+    let page_two = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: None,
+            agent_slug: None,
+            time_filter: None,
+            limit: 1,
+            offset: 1,
+        }))
+        .expect("page 2");
+    assert_eq!(page_two.len(), 1);
+    assert_eq!(page_two[0].id, 1);
+
+    let zero_limit = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: None,
+            agent_slug: None,
+            time_filter: None,
+            limit: 0,
+            offset: 0,
+        }))
+        .expect("zero limit");
+    assert!(zero_limit.is_empty());
+}
+
+#[test]
+fn list_sessions_after_close_returns_engine_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    copy_fixture_to(tmp.path());
+
+    let engine = CassEngine::open(tmp.path().to_string_lossy().into_owned()).expect("open");
+    engine.close().expect("close");
+
+    let runtime = current_thread_runtime();
+    let err = runtime
+        .block_on(engine.list_sessions(SessionFilter {
+            workspace_path: None,
+            agent_slug: None,
+            time_filter: None,
+            limit: 10,
+            offset: 0,
+        }))
+        .expect_err("list_sessions after close must fail");
     assert_eq!(err.kind(), "engine-closed", "got: {:?}", err);
 }

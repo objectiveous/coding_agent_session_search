@@ -20,7 +20,9 @@ use coding_agent_search::storage::sqlite::FrankenStorage;
 use coding_agent_search::ui::data as cass_ui_data;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::types::{CassError, Conversation, Message, Workspace};
+use crate::types::{
+    CassError, Conversation, Message, SessionFilter, SessionSummary, Workspace,
+};
 
 /// Bounded capacity for the command channel. Mostly arbitrary — the
 /// worker drains the queue as fast as cass calls return; backpressure
@@ -35,6 +37,10 @@ const CMD_CHANNEL_CAPACITY: usize = 32;
 pub(crate) enum StorageCmd {
     ListWorkspaces {
         reply: oneshot::Sender<Result<Vec<Workspace>, CassError>>,
+    },
+    ListSessions {
+        filter: SessionFilter,
+        reply: oneshot::Sender<Result<Vec<SessionSummary>, CassError>>,
     },
     LoadConversation {
         source_path: String,
@@ -177,6 +183,10 @@ fn handle_command(cmd: StorageCmd, storage: &FrankenStorage) {
                 .map_err(CassError::from);
             let _ = reply.send(result);
         }
+        StorageCmd::ListSessions { filter, reply } => {
+            let result = list_sessions_inner(storage, filter);
+            let _ = reply.send(result);
+        }
         StorageCmd::LoadConversation {
             source_path,
             reply,
@@ -240,5 +250,123 @@ fn expand_around_inner(
         .cloned()
         .map(Message::from)
         .collect())
+}
+
+fn normalize_workspace_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && !path.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn list_sessions_inner(
+    storage: &FrankenStorage,
+    filter: SessionFilter,
+) -> Result<Vec<SessionSummary>, CassError> {
+    if filter.limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    const PAGE_SIZE: i64 = 500;
+    let target_workspace = filter
+        .workspace_path
+        .as_deref()
+        .map(normalize_workspace_path);
+    let target_agent = filter.agent_slug.as_deref();
+    let time_filter = filter.time_filter.as_ref();
+
+    let offset = filter.offset as usize;
+    let limit = filter.limit as usize;
+    let target_count = offset.saturating_add(limit);
+
+    let mut matched = Vec::with_capacity(target_count.min(256));
+    let mut page_offset: i64 = 0;
+
+    while matched.len() < target_count {
+        let page = storage
+            .list_conversations(PAGE_SIZE, page_offset)
+            .map_err(CassError::from)?;
+        let fetched = page.len() as i64;
+        if fetched == 0 {
+            break;
+        }
+
+        for conv in page {
+            if conv.id.is_none() {
+                continue;
+            }
+
+            if let Some(target_ws) = target_workspace {
+                let matches_ws = conv
+                    .workspace
+                    .as_ref()
+                    .map(|p| {
+                        let s = p.to_string_lossy();
+                        normalize_workspace_path(&s) == target_ws
+                    })
+                    .unwrap_or(false);
+                if !matches_ws {
+                    continue;
+                }
+            }
+
+            if let Some(slug) = target_agent {
+                if !conv.agent_slug.eq_ignore_ascii_case(slug) {
+                    continue;
+                }
+            }
+
+            if let Some(tf) = time_filter {
+                let start = conv.started_at.or(conv.ended_at);
+                let end = conv.ended_at.or(conv.started_at);
+                if let Some(after) = tf.after_ms {
+                    if !end.is_some_and(|e| e >= after) {
+                        continue;
+                    }
+                }
+                if let Some(before) = tf.before_ms {
+                    if !start.is_some_and(|s| s <= before) {
+                        continue;
+                    }
+                }
+            }
+
+            matched.push(conv);
+            if matched.len() >= target_count {
+                break;
+            }
+        }
+
+        if fetched < PAGE_SIZE {
+            break;
+        }
+        page_offset = page_offset.saturating_add(fetched);
+    }
+
+    let mut summaries = Vec::with_capacity(limit.min(matched.len().saturating_sub(offset)));
+    for conv in matched.into_iter().skip(offset).take(limit) {
+        let Some(id) = conv.id else {
+            continue;
+        };
+        let message_count = storage
+            .count_messages_for_conversation(id)
+            .map_err(CassError::from)?;
+        summaries.push(SessionSummary {
+            id,
+            source_id: conv.source_id,
+            agent_slug: conv.agent_slug,
+            workspace_path: conv.workspace.map(|p| p.to_string_lossy().into_owned()),
+            title: conv.title,
+            started_at_ms: conv.started_at,
+            ended_at_ms: conv.ended_at,
+            message_count,
+            approx_tokens: conv.approx_tokens,
+            source_path: conv.source_path.to_string_lossy().into_owned(),
+        });
+    }
+
+    Ok(summaries)
 }
 

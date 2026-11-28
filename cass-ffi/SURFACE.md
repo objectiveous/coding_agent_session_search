@@ -135,6 +135,7 @@ pub struct SessionSummary {
     pub started_at_ms: Option<i64>,
     pub ended_at_ms: Option<i64>,
     pub message_count: i64,
+    pub approx_tokens: Option<i64>,
     pub source_path: String,
 }
 

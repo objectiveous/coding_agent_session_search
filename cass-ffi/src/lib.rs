@@ -55,7 +55,7 @@ use tokio::runtime::Runtime;
 
 pub use types::{
     CassError, Conversation, IndexProgressSnapshot, Message, MessageRole, SearchHit, SearchOpts,
-    TimeFilter, Workspace,
+    SessionFilter, SessionSummary, TimeFilter, Workspace,
 };
 
 use storage_worker::{StorageCmd, StorageHandle, StorageWorker};
@@ -224,6 +224,19 @@ impl CassEngine {
         let storage = self.storage_handle()?;
         storage
             .send(|reply| StorageCmd::ListWorkspaces { reply })
+            .await
+    }
+
+    /// List indexed sessions matching `filter` without loading message
+    /// bodies. Wraps `FrankenStorage::list_conversations` and routes
+    /// through the storage worker actor.
+    pub async fn list_sessions(
+        &self,
+        filter: SessionFilter,
+    ) -> Result<Vec<SessionSummary>, CassError> {
+        let storage = self.storage_handle()?;
+        storage
+            .send(|reply| StorageCmd::ListSessions { filter, reply })
             .await
     }
 
