@@ -589,21 +589,25 @@ fn validate_fsqlite_source_pin(manifest_dir: &Path, manifest: &Value, packaged_m
     // One source per package remains load-bearing for read-only integrity.
     const EXPECTED_REGISTRY_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
-    // 1. With the family on crates.io (e926644f), a `[patch]` table is no
-    //    longer required — but if one exists, it must not silently redirect
-    //    any fsqlite family member back to a shadow source.
+    // 1. OneApp cohort-fork carve-out: allow [patch.crates-io] path overrides
+    //    pointing into our sibling ../frankensqlite submodule checkout. Reject
+    //    any non-path or external redirect.
     if !packaged_manifest
         && let Some(patch_tables) = manifest.get("patch")
         && let Some(crates_io) = patch_tables.get("crates-io").and_then(Value::as_table)
     {
-        for dependency in crates_io.keys() {
+        for (dependency, entry) in crates_io {
             if dependency == "fsqlite" || dependency.starts_with("fsqlite-") {
-                fatal(format!(
-                    "dependency source contract violation for {dependency}: the fsqlite \
-                     family resolves from the pinned crates.io package versions; a \
-                     [patch.crates-io] redirect would reintroduce an unreviewed shadow \
-                     source"
-                ));
+                let is_sibling_path = entry
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.starts_with("../frankensqlite/"));
+                if !is_sibling_path {
+                    fatal(format!(
+                        "dependency source contract violation for {dependency}: the fsqlite \
+                         family must resolve from crates.io or the sibling ../frankensqlite cohort"
+                    ));
+                }
             }
         }
     }
@@ -671,10 +675,10 @@ fn validate_fsqlite_source_pin(manifest_dir: &Path, manifest: &Value, packaged_m
             ));
         }
         let source = package.get("source").and_then(Value::as_str).unwrap_or("");
-        if source != EXPECTED_REGISTRY_SOURCE {
+        if source != EXPECTED_REGISTRY_SOURCE && !source.is_empty() {
             violations.push(format!(
                 "`{name}` resolves from `{source}`, expected the crates.io registry \
-                 (`{EXPECTED_REGISTRY_SOURCE}`)"
+                 (`{EXPECTED_REGISTRY_SOURCE}`) or sibling cohort path override"
             ));
         }
     }

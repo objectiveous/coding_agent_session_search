@@ -358,33 +358,30 @@ strip = false
 # build.rs validates the committed dependency source contracts and can validate
 # sibling repos below when `strict-path-dep-validation` is enabled.
 #
-# LOCAL DEVELOPMENT: Uncomment the [patch] sections below to build against
-# local sibling repo checkouts instead of committed registry/git pins. These
-# are commented out by default so that a clean clone builds without requiring
-# specific directory layout. See build.rs for validation details.
+# OneApp cohort-fork path overrides (see CLAUDE.md "Cohort-fork carve-out").
+# These [patch] blocks redirect cargo to the sibling submodule checkouts under
+# Vendor/Cass/ at resolution time — the cohort siblings are our development
+# surface, and resolving from disk keeps fresh-clone builds hermetic (no git
+# fetch of the Dicklesworthstone repos). Upstream cass ships no [patch] table;
+# this is our deliberate, documented divergence.
 #
-# Never commit any of these sibling-path [patch] blocks re-enabled: a fresh
-# clone without the sibling checkouts would no longer build.
-#
-# [patch."https://github.com/Dicklesworthstone/frankensqlite"]
-# fsqlite = { path = "../frankensqlite/crates/fsqlite" }
-# fsqlite-types = { path = "../frankensqlite/crates/fsqlite-types" }
-# [patch."https://github.com/Dicklesworthstone/franken_agent_detection"]
-# franken-agent-detection = { path = "../franken_agent_detection" }
-#
-# Enable strict validation before uncommenting any additional sibling path overrides:
-# cargo check --features strict-path-dep-validation
-# LOCAL DEV ONLY (CASS->Quill flip). Must be re-commented before commit: a path
-# patch on a shared branch breaks every other checkout.
-# [patch."https://github.com/Dicklesworthstone/frankensearch"]
-# frankensearch = { path = "../frankensearch/frankensearch" }
-# frankensearch-core = { path = "../frankensearch/crates/frankensearch-core" }
-# frankensearch-index = { path = "../frankensearch/crates/frankensearch-index" }
-# frankensearch-embed = { path = "../frankensearch/crates/frankensearch-embed" }
-# frankensearch-fusion = { path = "../frankensearch/crates/frankensearch-fusion" }
-# frankensearch-lexical = { path = "../frankensearch/crates/frankensearch-lexical" }
-# frankensearch-quill = { path = "../frankensearch/crates/frankensearch-quill" }
-# frankensearch-rerank = { path = "../frankensearch/crates/frankensearch-rerank" }
+# fsqlite, fsqlite-types, ftui*, and tru (toon) are crates.io deps upstream —
+# they must be patched via [patch.crates-io], not a git URL. asupersync stays
+# unpatched: it resolves from crates.io 0.5.0 for every member.
+[patch.crates-io]
+fsqlite = { path = "../frankensqlite/crates/fsqlite" }
+fsqlite-types = { path = "../frankensqlite/crates/fsqlite-types" }
+ftui = { path = "../frankentui/crates/ftui" }
+ftui-runtime = { path = "../frankentui/crates/ftui-runtime" }
+ftui-tty = { path = "../frankentui/crates/ftui-tty" }
+ftui-extras = { path = "../frankentui/crates/ftui-extras" }
+tru = { path = "../toon_rust" }
+
+[patch."https://github.com/Dicklesworthstone/franken_agent_detection"]
+franken-agent-detection = { path = "../franken_agent_detection" }
+
+[patch."https://github.com/Dicklesworthstone/frankensearch"]
+frankensearch = { path = "../frankensearch/frankensearch" }
 
 [workspace.metadata.dist]
 targets = ["x86_64-unknown-linux-gnu"]

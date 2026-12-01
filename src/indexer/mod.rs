@@ -3764,6 +3764,9 @@ impl Drop for IndexRunLockGuard {
         let _ = self.file.flush();
         let _ = crate::search::asset_state::clear_index_run_lock_metadata_sidecar(&self._path);
         let _ = self.file.unlock();
+        // Remove the lock file after releasing the OS flock so stale 0-byte
+        // files don't confuse operators into thinking an index run is active.
+        let _ = std::fs::remove_file(&self._path);
     }
 }
 

@@ -32025,6 +32025,28 @@ fn verify_search_lexical_repair_publication(
     )
 }
 
+/// Public entry point for downstream embedders (cass-ffi etc.) to run the
+/// same lexical self-heal that the cass CLI runs before each search command.
+/// Ensures the Tantivy index matches the canonical SQLite content; if the
+/// index is missing or stale, rebuilds it from the canonical DB.
+///
+/// Synchronous; do not call from an async context without `spawn_blocking`.
+pub fn run_search_lexical_self_heal(data_dir: &Path) -> anyhow::Result<&'static str> {
+    let db_path = data_dir.join("agent_search.db");
+    let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+    let (result, _reader) = ensure_lexical_assets_for_search_admitting(
+        data_dir,
+        &db_path,
+        &index_path,
+        None,
+        std::time::Instant::now(),
+        false,
+        false,
+    )
+    .map_err(|err| anyhow::anyhow!("{}: {}", err.kind, err.message))?;
+    Ok(result.action)
+}
+
 #[cfg(test)]
 fn ensure_lexical_assets_for_search(
     data_dir: &Path,

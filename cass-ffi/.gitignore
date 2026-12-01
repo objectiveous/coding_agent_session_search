@@ -1,0 +1,4 @@
+target/
+generated/
+swift-tests/.build/
+swift-tests/Package.resolved
