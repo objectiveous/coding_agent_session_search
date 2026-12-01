@@ -30,6 +30,7 @@
 //! alongside their methods in subsequent passes.
 
 mod index_run;
+mod mining;
 mod storage_worker;
 mod types;
 
@@ -54,8 +55,10 @@ use parking_lot::Mutex;
 use tokio::runtime::Runtime;
 
 pub use types::{
-    CassError, Conversation, IndexProgressSnapshot, Message, MessageRole, SearchHit, SearchOpts,
-    SessionFilter, SessionSummary, TimeFilter, Workspace,
+    CassError, Conversation, EvidenceExcerpt, EvidencePack, IndexProgressSnapshot,
+    LessonCandidateRecord, LessonConfidence, LessonKind, LessonStatus, Message, MessageRole,
+    SearchHit, SearchOpts, SessionFilter, SessionQualityScore, SessionSummary, TimeFilter,
+    Workspace,
 };
 
 use storage_worker::{StorageCmd, StorageHandle, StorageWorker};
@@ -278,6 +281,58 @@ impl CassEngine {
                 message_idx,
                 before,
                 after,
+                reply,
+            })
+            .await
+    }
+
+    /// Score indexed sessions matching `filter` for skill-mining quality.
+    ///
+    /// Returns one `SessionQualityScore` (normalized `0.0..=1.0`, positive and
+    /// missing signal lists, and message/tool counts) per matched session.
+    pub async fn score_sessions(
+        &self,
+        filter: SessionFilter,
+    ) -> Result<Vec<SessionQualityScore>, CassError> {
+        let storage = self.storage_handle()?;
+        storage
+            .send(|reply| StorageCmd::ScoreSessions { filter, reply })
+            .await
+    }
+
+    /// Build a deterministic, token-budgeted, redacted `EvidencePack` for a
+    /// single indexed session.
+    ///
+    /// Every free-text field passes through CASS's redaction pass (secrets,
+    /// home-directory paths, emails, opaque digests) before crossing FFI.
+    pub async fn pack_session_evidence(
+        &self,
+        source_path: String,
+        max_tokens: u32,
+    ) -> Result<EvidencePack, CassError> {
+        let storage = self.storage_handle()?;
+        storage
+            .send(|reply| StorageCmd::PackSessionEvidence {
+                source_path,
+                max_tokens,
+                reply,
+            })
+            .await
+    }
+
+    /// Extract deterministic, redacted, deduplicated lesson candidates across
+    /// indexed sessions matching `filter` whose quality score meets
+    /// `min_quality` (`0.0..=1.0`).
+    pub async fn extract_deterministic_lessons(
+        &self,
+        filter: SessionFilter,
+        min_quality: f64,
+    ) -> Result<Vec<LessonCandidateRecord>, CassError> {
+        let storage = self.storage_handle()?;
+        storage
+            .send(|reply| StorageCmd::ExtractDeterministicLessons {
+                filter,
+                min_quality,
                 reply,
             })
             .await

@@ -658,6 +658,7 @@ dependencies = [
  "anyhow",
  "coding-agent-search",
  "parking_lot",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

@@ -460,3 +460,290 @@ fn list_sessions_after_close_returns_engine_closed() {
         .expect_err("list_sessions after close must fail");
     assert_eq!(err.kind(), "engine-closed", "got: {:?}", err);
 }
+
+fn insert_rich_session_with_secrets(data_dir: &Path) -> String {
+    use coding_agent_search::model::types::{Agent, AgentKind, Conversation, Message, MessageRole};
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+
+    let db_path = data_dir.join("agent_search.db");
+    let storage = FrankenStorage::open(&db_path).expect("open FrankenStorage on fixture copy");
+
+    let agent_id = storage
+        .ensure_agent(&Agent {
+            id: None,
+            slug: "claude_code".to_string(),
+            name: "Claude Code".to_string(),
+            version: None,
+            kind: AgentKind::Cli,
+        })
+        .expect("ensure_agent");
+
+    let workspace_id = storage
+        .ensure_workspace(
+            Path::new("/Users/alice/Projects/OneWorkspace"),
+            Some("OneWorkspace"),
+        )
+        .expect("ensure_workspace");
+
+    let source_path = "/Users/alice/.claude/projects/one/session-mining-test.jsonl".to_string();
+    let convo = Conversation {
+        id: None,
+        agent_slug: "claude_code".to_string(),
+        workspace: Some(Path::new("/Users/alice/Projects/OneWorkspace").to_path_buf()),
+        external_id: Some("mining-test-1".to_string()),
+        title: Some("Fix build for /Users/alice/Projects/OneWorkspace (alice@example.com)".to_string()),
+        source_path: Path::new(&source_path).to_path_buf(),
+        started_at: Some(1_765_000_000_000),
+        ended_at: Some(1_765_000_120_000),
+        approx_tokens: Some(500),
+        metadata_json: serde_json::json!({}),
+        messages: vec![
+            Message {
+                id: None,
+                idx: 0,
+                role: MessageRole::User,
+                author: Some("alice".to_string()),
+                created_at: Some(1_765_000_000_000),
+                content: "My build failed at /Users/alice/Projects/OneWorkspace with token ghp_1234567890abcdef1234567890abcdef1234 and contact alice@example.com. Please diagnose.".to_string(),
+                extra_json: serde_json::json!({}),
+                snippets: vec![],
+            },
+            Message {
+                id: None,
+                idx: 1,
+                role: MessageRole::Tool,
+                author: None,
+                created_at: Some(1_765_000_030_000),
+                content: "error: linker command failed; digest 0123456789abcdef0123456789abcdef01234567".to_string(),
+                extra_json: serde_json::json!({}),
+                snippets: vec![],
+            },
+            Message {
+                id: None,
+                idx: 2,
+                role: MessageRole::User,
+                author: Some("alice".to_string()),
+                created_at: Some(1_765_000_060_000),
+                content: "Try linking OpenDirectory and never patch vendored dependencies in place.".to_string(),
+                extra_json: serde_json::json!({}),
+                snippets: vec![],
+            },
+            Message {
+                id: None,
+                idx: 3,
+                role: MessageRole::Agent,
+                author: Some("claude".to_string()),
+                created_at: Some(1_765_000_120_000),
+                content: concat!(
+                    "Root cause: sysinfo 0.40 on macOS requires OpenDirectory in OTHER_LDFLAGS.\n",
+                    "Invariant: Always run mise run test Flashbacks before landing /Users/alice/Projects/OneWorkspace changes.\n",
+                    "We abandoned the manual xcodebuild flag override because it didn't work in worktrees.\n",
+                    "```bash\n",
+                    "mise run cassffi-setup && mise run test Flashbacks\n",
+                    "```\n",
+                    "Verified: all tests passed with zero errors (API key sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890abcd)."
+                )
+                .to_string(),
+                extra_json: serde_json::json!({}),
+                snippets: vec![],
+            },
+        ],
+        source_id: "local".to_string(),
+        origin_host: None,
+    };
+
+    storage
+        .insert_conversation_tree(agent_id, Some(workspace_id), &convo)
+        .expect("insert_conversation_tree");
+    storage.close().expect("close storage");
+    source_path
+}
+
+#[test]
+fn score_sessions_scores_fixture_and_rich_sessions() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    copy_fixture_to(tmp.path());
+    insert_rich_session_with_secrets(tmp.path());
+
+    let engine = CassEngine::open(tmp.path().to_string_lossy().into_owned()).expect("open");
+    let runtime = current_thread_runtime();
+
+    let scores = runtime
+        .block_on(engine.score_sessions(SessionFilter {
+            workspace_path: None,
+            agent_slug: None,
+            time_filter: None,
+            limit: 10,
+            offset: 0,
+        }))
+        .expect("score_sessions should succeed");
+
+    assert_eq!(scores.len(), 3, "fixture (2) + inserted rich session (1)");
+    for s in &scores {
+        assert!(
+            (0.0..=1.0).contains(&s.score),
+            "score must be in 0..=1, got {}",
+            s.score
+        );
+        assert!(
+            !s.source_path.contains("/Users/alice"),
+            "score source_path must redact home directory: {}",
+            s.source_path
+        );
+    }
+
+    // The newly inserted session (highest started_at) should be first and score high.
+    let rich = &scores[0];
+    assert_eq!(rich.user_message_count, 2);
+    assert!(rich.tool_call_count >= 2);
+    assert!(
+        rich.score >= 0.85,
+        "rich multi-turn verified session should score high, got {} (positive={:?}, missing={:?})",
+        rich.score,
+        rich.positive_signals,
+        rich.missing_signals
+    );
+    assert!(rich.positive_signals.contains(&"multi_turn_user_guidance".to_string()));
+    assert!(rich.positive_signals.contains(&"verification_outcome".to_string()));
+}
+
+#[test]
+fn pack_session_evidence_enforces_budget_and_redacts_secrets_and_home_paths() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    copy_fixture_to(tmp.path());
+    let source_path = insert_rich_session_with_secrets(tmp.path());
+
+    let engine = CassEngine::open(tmp.path().to_string_lossy().into_owned()).expect("open");
+    let runtime = current_thread_runtime();
+
+    let pack = runtime
+        .block_on(engine.pack_session_evidence(source_path.clone(), 4_000))
+        .expect("pack_session_evidence should succeed");
+
+    assert!(!pack.redacted_excerpts.is_empty());
+    assert!(pack.redaction_count > 0, "expected redactions to be counted");
+    assert!(
+        !pack.source_path.contains("/Users/alice"),
+        "source_path leaked home dir: {}",
+        pack.source_path
+    );
+    if let Some(title) = &pack.title {
+        assert!(!title.contains("/Users/alice"), "title leaked home dir: {title}");
+        assert!(!title.contains("alice@example.com"), "title leaked email: {title}");
+    }
+    if let Some(ws) = &pack.workspace_path {
+        assert!(!ws.contains("/Users/alice"), "workspace leaked home dir: {ws}");
+    }
+
+    let combined: String = pack
+        .redacted_excerpts
+        .iter()
+        .map(|e| e.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!combined.contains("ghp_1234567890"), "GitHub token leaked: {combined}");
+    assert!(!combined.contains("sk-proj-ABCDEF"), "OpenAI key leaked: {combined}");
+    assert!(!combined.contains("/Users/alice"), "home path leaked: {combined}");
+    assert!(!combined.contains("alice@example.com"), "email leaked: {combined}");
+    assert!(
+        !combined.contains("0123456789abcdef0123456789abcdef01234567"),
+        "long hex digest leaked: {combined}"
+    );
+
+    // Tight budget must truncate and stay bounded.
+    let tight = runtime
+        .block_on(engine.pack_session_evidence(source_path, 60))
+        .expect("tight pack_session_evidence should succeed");
+    assert!(tight.truncated, "tight 60-token budget should mark truncated=true");
+    assert!(
+        tight.approx_tokens <= 65,
+        "tight budget exceeded: approx_tokens={}",
+        tight.approx_tokens
+    );
+}
+
+#[test]
+fn extract_deterministic_lessons_produces_redacted_deduplicated_candidates() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    copy_fixture_to(tmp.path());
+    insert_rich_session_with_secrets(tmp.path());
+
+    let engine = CassEngine::open(tmp.path().to_string_lossy().into_owned()).expect("open");
+    let runtime = current_thread_runtime();
+
+    let lessons = runtime
+        .block_on(engine.extract_deterministic_lessons(
+            SessionFilter {
+                workspace_path: None,
+                agent_slug: None,
+                time_filter: None,
+                limit: 10,
+                offset: 0,
+            },
+            0.7,
+        ))
+        .expect("extract_deterministic_lessons should succeed");
+
+    assert!(
+        !lessons.is_empty(),
+        "expected deterministic lessons from rich session"
+    );
+
+    let has_recipe = lessons
+        .iter()
+        .any(|l| l.kind == cass_ffi::LessonKind::CommandRecipe);
+    let has_invariant = lessons
+        .iter()
+        .any(|l| l.kind == cass_ffi::LessonKind::Invariant);
+    let has_gotcha = lessons
+        .iter()
+        .any(|l| l.kind == cass_ffi::LessonKind::Gotcha);
+    assert!(has_recipe, "expected CommandRecipe lesson, got: {lessons:?}");
+    assert!(has_invariant, "expected Invariant lesson, got: {lessons:?}");
+    assert!(has_gotcha, "expected Gotcha lesson, got: {lessons:?}");
+
+    for lesson in &lessons {
+        assert!(!lesson.lesson_id.is_empty());
+        assert!(!lesson.summary.contains("/Users/alice"), "leaked home dir: {}", lesson.summary);
+        assert!(!lesson.summary.contains("ghp_1234567890"), "leaked token: {}", lesson.summary);
+        assert!(!lesson.summary.contains("sk-proj-ABCDEF"), "leaked key: {}", lesson.summary);
+        assert!(!lesson.summary.contains("alice@example.com"), "leaked email: {}", lesson.summary);
+        for r in &lesson.source_refs {
+            assert!(!r.contains("/Users/alice"), "leaked home dir in source_ref: {r}");
+        }
+    }
+}
+
+#[test]
+fn mining_methods_after_close_return_engine_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    copy_fixture_to(tmp.path());
+
+    let engine = CassEngine::open(tmp.path().to_string_lossy().into_owned()).expect("open");
+    engine.close().expect("close");
+
+    let runtime = current_thread_runtime();
+    let e1 = runtime
+        .block_on(engine.score_sessions(SessionFilter {
+            limit: 5,
+            ..Default::default()
+        }))
+        .expect_err("score_sessions after close must fail");
+    assert_eq!(e1.kind(), "engine-closed");
+
+    let e2 = runtime
+        .block_on(engine.pack_session_evidence("/tmp/none".to_string(), 1000))
+        .expect_err("pack_session_evidence after close must fail");
+    assert_eq!(e2.kind(), "engine-closed");
+
+    let e3 = runtime
+        .block_on(engine.extract_deterministic_lessons(
+            SessionFilter {
+                limit: 5,
+                ..Default::default()
+            },
+            0.5,
+        ))
+        .expect_err("extract_deterministic_lessons after close must fail");
+    assert_eq!(e3.kind(), "engine-closed");
+}

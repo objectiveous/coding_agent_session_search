@@ -48,6 +48,7 @@ tracing = "*"
 # Tests open a CassEngine against a tempdir copy of the in-tree fixture,
 # so they don't mutate the committed fixture under tests/fixtures/.
 tempfile = "3"
+serde_json = "1"
 
 [build-dependencies]
 # Modern UniFFI proc-macro mode doesn't strictly require a build.rs, but

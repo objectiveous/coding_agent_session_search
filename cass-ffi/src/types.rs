@@ -129,6 +129,105 @@ pub struct SessionFilter {
     pub offset: u32,
 }
 
+/// Deterministic quality assessment for an indexed coding-agent session.
+///
+/// `score` is normalized to `0.0..=1.0`. `positive_signals` and
+/// `missing_signals` enumerate human-readable heuristics that contributed to
+/// or detracted from the score so downstream skill-mining pipelines can
+/// threshold and explain session selection.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SessionQualityScore {
+    pub conversation_id: i64,
+    pub source_path: String,
+    pub score: f64,
+    pub positive_signals: Vec<String>,
+    pub missing_signals: Vec<String>,
+    pub tool_call_count: u32,
+    pub user_message_count: u32,
+    pub assistant_message_count: u32,
+    pub total_message_count: u32,
+}
+
+/// Single redacted message excerpt included inside an `EvidencePack`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct EvidenceExcerpt {
+    pub message_idx: i64,
+    pub role: MessageRole,
+    pub created_at_ms: Option<i64>,
+    pub content: String,
+    pub approx_tokens: u32,
+}
+
+/// Token-budgeted, redacted evidence pack for a single session.
+///
+/// Every free-text field (`source_path`, `title`, `workspace_path`,
+/// `redacted_excerpts[].content`, `source_refs`) has passed through CASS's
+/// redaction pass (secrets, home paths, emails, opaque digests) before
+/// crossing FFI.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct EvidencePack {
+    pub conversation_id: Option<i64>,
+    pub source_path: String,
+    pub title: Option<String>,
+    pub agent_slug: String,
+    pub workspace_path: Option<String>,
+    pub redacted_excerpts: Vec<EvidenceExcerpt>,
+    pub source_refs: Vec<String>,
+    pub approx_tokens: u32,
+    pub redaction_count: u32,
+    pub truncated: bool,
+}
+
+/// Kind of durable knowledge captured by a deterministic lesson candidate.
+/// Mirrors `coding_agent_search::lessons::LessonKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum LessonKind {
+    ReusableDecision,
+    FailedApproach,
+    CommandRecipe,
+    Invariant,
+    Gotcha,
+    SecurityWarning,
+}
+
+/// Confidence level for a deterministic lesson candidate.
+/// Mirrors `coding_agent_search::lessons::LessonConfidence`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum LessonConfidence {
+    Low,
+    Medium,
+    High,
+}
+
+/// Lifecycle status of a lesson within its topic graph.
+/// Mirrors `coding_agent_search::lessons::LessonStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum LessonStatus {
+    Active,
+    Superseded,
+    Outdated,
+}
+
+/// Durable, metadata-first lesson candidate extracted deterministically from
+/// indexed sessions and deduplicated through CASS's `LessonGraph`.
+///
+/// All text fields (`topic`, `project`, `summary`, `source_refs`, `applies_to`)
+/// are redacted before crossing FFI.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct LessonCandidateRecord {
+    pub lesson_id: String,
+    pub topic: String,
+    pub project: String,
+    pub kind: LessonKind,
+    pub confidence: LessonConfidence,
+    pub status: LessonStatus,
+    pub freshness_ms: u64,
+    pub source_refs: Vec<String>,
+    pub applies_to: Vec<String>,
+    pub summary: String,
+    pub redaction_count: u32,
+}
+
 /// Polled snapshot of an in-flight (or finished) indexing run.
 ///
 /// cass's progress model is poll-based: an `Arc<IndexingProgress>` shared
@@ -265,6 +364,16 @@ impl CassError {
                 db_path.display()
             ),
             hint: Some("run `cass index --full` to populate the lexical index.".to_string()),
+            retryable: false,
+        }
+    }
+
+    pub(crate) fn not_found(msg: impl Into<String>) -> Self {
+        CassError::Failed {
+            code: 8,
+            kind: "not-found".to_string(),
+            message: msg.into(),
+            hint: None,
             retryable: false,
         }
     }

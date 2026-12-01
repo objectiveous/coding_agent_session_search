@@ -20,8 +20,12 @@ use coding_agent_search::storage::sqlite::FrankenStorage;
 use coding_agent_search::ui::data as cass_ui_data;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::mining::{
+    extract_deterministic_lessons_inner, pack_session_evidence_inner, score_sessions_inner,
+};
 use crate::types::{
-    CassError, Conversation, Message, SessionFilter, SessionSummary, Workspace,
+    CassError, Conversation, EvidencePack, LessonCandidateRecord, Message, SessionFilter,
+    SessionQualityScore, SessionSummary, Workspace,
 };
 
 /// Bounded capacity for the command channel. Mostly arbitrary — the
@@ -52,6 +56,20 @@ pub(crate) enum StorageCmd {
         before: u32,
         after: u32,
         reply: oneshot::Sender<Result<Vec<Message>, CassError>>,
+    },
+    ScoreSessions {
+        filter: SessionFilter,
+        reply: oneshot::Sender<Result<Vec<SessionQualityScore>, CassError>>,
+    },
+    PackSessionEvidence {
+        source_path: String,
+        max_tokens: u32,
+        reply: oneshot::Sender<Result<EvidencePack, CassError>>,
+    },
+    ExtractDeterministicLessons {
+        filter: SessionFilter,
+        min_quality: f64,
+        reply: oneshot::Sender<Result<Vec<LessonCandidateRecord>, CassError>>,
     },
 }
 
@@ -212,6 +230,26 @@ fn handle_command(cmd: StorageCmd, storage: &FrankenStorage) {
             );
             let _ = reply.send(result);
         }
+        StorageCmd::ScoreSessions { filter, reply } => {
+            let result = score_sessions_inner(storage, filter);
+            let _ = reply.send(result);
+        }
+        StorageCmd::PackSessionEvidence {
+            source_path,
+            max_tokens,
+            reply,
+        } => {
+            let result = pack_session_evidence_inner(storage, source_path, max_tokens);
+            let _ = reply.send(result);
+        }
+        StorageCmd::ExtractDeterministicLessons {
+            filter,
+            min_quality,
+            reply,
+        } => {
+            let result = extract_deterministic_lessons_inner(storage, filter, min_quality);
+            let _ = reply.send(result);
+        }
     }
 }
 
@@ -261,7 +299,7 @@ fn normalize_workspace_path(path: &str) -> &str {
     }
 }
 
-fn list_sessions_inner(
+pub(crate) fn list_sessions_inner(
     storage: &FrankenStorage,
     filter: SessionFilter,
 ) -> Result<Vec<SessionSummary>, CassError> {
