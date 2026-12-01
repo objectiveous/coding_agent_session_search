@@ -102,8 +102,10 @@ impl StorageWorker {
         let (init_tx, init_rx) = std_mpsc::channel::<Result<(), CassError>>();
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<StorageCmd>(CMD_CHANNEL_CAPACITY);
 
+        const STORAGE_WORKER_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
         let join = thread::Builder::new()
             .name("cass-ffi-storage".to_string())
+            .stack_size(STORAGE_WORKER_STACK_SIZE_BYTES)
             .spawn(move || {
                 // FrankenStorage::open is sync and !Send; opening it on
                 // this dedicated thread keeps the `Rc<RefCell<…>>` interior

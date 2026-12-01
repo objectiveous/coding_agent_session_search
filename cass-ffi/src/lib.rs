@@ -122,56 +122,75 @@ impl CassEngine {
     /// emits during `cass index`. Both halves of the concurrency model
     /// (search-side `Arc<SearchClient>` + storage-side worker thread)
     /// come up here; failures during either rollback the other.
+    ///
+    /// Runs on a dedicated 8 MiB OS thread because `run_search_lexical_self_heal`
+    /// drives `asupersync`/`fsqlite` synchronously and can overflow the 512 KB
+    /// stack of macOS GCD / Swift Concurrency cooperative pool threads.
     #[uniffi::constructor]
     pub fn open(data_dir: String) -> Result<Arc<Self>, CassError> {
-        let data_dir = PathBuf::from(data_dir);
-        let layout = DataLayout::for_dir(&data_dir);
+        const OPEN_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+        let handle = std::thread::Builder::new()
+            .name("cass-ffi-open".to_string())
+            .stack_size(OPEN_STACK_SIZE_BYTES)
+            .spawn(move || {
+                let data_dir = PathBuf::from(data_dir);
+                let layout = DataLayout::for_dir(&data_dir);
 
-        if !layout.db_path.exists() {
-            return Err(CassError::data_dir_missing_db(&layout.db_path, &data_dir));
-        }
+                if !layout.db_path.exists() {
+                    return Err(CassError::data_dir_missing_db(&layout.db_path, &data_dir));
+                }
 
-        // Self-heal the lexical index before opening the SearchClient — same
-        // prelude that cass's CLI runs before each search command. Without
-        // this, a stale or partially-rebuilt Tantivy index returns zero hits
-        // for queries whose canonical content lives in SQLite.
-        run_search_lexical_self_heal(&data_dir).map_err(CassError::from)?;
+                // Self-heal the lexical index before opening the SearchClient — same
+                // prelude that cass's CLI runs before each search command. Without
+                // this, a stale or partially-rebuilt Tantivy index returns zero hits
+                // for queries whose canonical content lives in SQLite.
+                run_search_lexical_self_heal(&data_dir).map_err(CassError::from)?;
 
-        // Storage worker first: cheaper to roll back (drop the Sender,
-        // worker exits) than to roll back the SearchClient + tokio runtime.
-        let storage = StorageWorker::spawn(layout.db_path.clone())?;
+                // Storage worker first: cheaper to roll back (drop the Sender,
+                // worker exits) than to roll back the SearchClient + tokio runtime.
+                let storage = StorageWorker::spawn(layout.db_path.clone())?;
 
-        // Match the `cass search` CLI's reader contract (lib.rs run_cli_search):
-        // snapshot reader, no on-search reload, no warm worker. The CLI exits
-        // after one query and re-opens for the next; long-lived FFI consumers
-        // (FlashbacksEngine) follow the same pattern by close+reopen-ing the
-        // engine when they want to see content indexed since open. With
-        // `enable_reload: true` (the previous default), every search
-        // re-acquired tantivy's META_LOCK, and any background indexer that
-        // ran `run_index` concurrently could rename the live index directory
-        // out from under the reader — surfacing as
-        // `Failed to acquire Lockfile: IoError(Os { code: 2, kind: NotFound })`
-        // (the bare `From<LockError>` path in tantivy's reader/mod.rs:194).
-        // Snapshot semantics avoid the race entirely.
-        let search = SearchClient::open_with_options(
-            &layout.index_path,
-            Some(&layout.db_path),
-            SearchClientOptions {
-                enable_reload: false,
-                enable_warm: false,
-                strict_read_only: false,
-            },
-        )
-        .map_err(CassError::from)?
-        .ok_or_else(|| CassError::data_dir_missing_index(&layout.index_path, &layout.db_path))?;
-        let runtime = Runtime::new().map_err(|err| CassError::internal(err.to_string()))?;
+                // Match the `cass search` CLI's reader contract (lib.rs run_cli_search):
+                // snapshot reader, no on-search reload, no warm worker. The CLI exits
+                // after one query and re-opens for the next; long-lived FFI consumers
+                // (FlashbacksEngine) follow the same pattern by close+reopen-ing the
+                // engine when they want to see content indexed since open. With
+                // `enable_reload: true` (the previous default), every search
+                // re-acquired tantivy's META_LOCK, and any background indexer that
+                // ran `run_index` concurrently could rename the live index directory
+                // out from under the reader — surfacing as
+                // `Failed to acquire Lockfile: IoError(Os { code: 2, kind: NotFound })`
+                // (the bare `From<LockError>` path in tantivy's reader/mod.rs:194).
+                // Snapshot semantics avoid the race entirely.
+                let search = SearchClient::open_with_options(
+                    &layout.index_path,
+                    Some(&layout.db_path),
+                    SearchClientOptions {
+                        enable_reload: false,
+                        enable_warm: false,
+                        strict_read_only: false,
+                    },
+                )
+                .map_err(CassError::from)?
+                .ok_or_else(|| {
+                    CassError::data_dir_missing_index(&layout.index_path, &layout.db_path)
+                })?;
+                let runtime =
+                    Runtime::new().map_err(|err| CassError::internal(err.to_string()))?;
 
-        Ok(Arc::new(Self {
-            runtime,
-            search: Mutex::new(Some(Arc::new(search))),
-            storage: Mutex::new(Some(storage)),
-            data_dir,
-        }))
+                Ok(Arc::new(Self {
+                    runtime,
+                    search: Mutex::new(Some(Arc::new(search))),
+                    storage: Mutex::new(Some(storage)),
+                    data_dir,
+                }))
+            })
+            .map_err(|err| {
+                CassError::internal(format!("failed to spawn cass-ffi-open thread: {err}"))
+            })?;
+        handle
+            .join()
+            .map_err(|_| CassError::internal("cass-ffi-open thread panicked".to_string()))?
     }
 
     /// Close the engine: drop the SearchClient (Tantivy reader + SQLite

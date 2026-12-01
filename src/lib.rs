@@ -32042,6 +32042,7 @@ pub fn run_search_lexical_self_heal(data_dir: &Path) -> anyhow::Result<&'static 
         std::time::Instant::now(),
         false,
         false,
+        false,
     )
     .map_err(|err| anyhow::anyhow!("{}: {}", err.kind, err.message))?;
     Ok(result.action)
@@ -32067,6 +32068,7 @@ fn ensure_lexical_assets_for_search(
         started_at,
         dry_run,
         robot_bounded_degraded,
+        true,
     )
     .map(|(self_heal, _)| self_heal)
 }
@@ -32079,6 +32081,7 @@ fn ensure_lexical_assets_for_search(
 /// on Windows an open reader blocks the rename that publishes a generation
 /// (coding_agent_session_search-lndgg). Tests that need only the verdict call
 /// `ensure_lexical_assets_for_search`.
+#[allow(clippy::too_many_arguments)]
 fn ensure_lexical_assets_for_search_admitting(
     data_dir: &Path,
     db_path: &Path,
@@ -32087,6 +32090,7 @@ fn ensure_lexical_assets_for_search_admitting(
     started_at: Instant,
     dry_run: bool,
     robot_bounded_degraded: bool,
+    allow_background_spawn: bool,
 ) -> CliResult<(
     SearchLexicalSelfHeal,
     Option<crate::search::tantivy::OpenedLexicalIndex>,
@@ -32166,12 +32170,14 @@ fn ensure_lexical_assets_for_search_admitting(
     if !diagnosis.existing_index_search_allowed
         && let Err(mut error) = admit_search_lexical_repair(db_path, &reason)
     {
-        if let Some(note) = start_background_lexical_repair_for_search(
-            data_dir,
-            db_path,
-            "search-lexical-repair-over-inline-budget",
-            true,
-        ) {
+        if allow_background_spawn
+            && let Some(note) = start_background_lexical_repair_for_search(
+                data_dir,
+                db_path,
+                "search-lexical-repair-over-inline-budget",
+                true,
+            )
+        {
             error.hint = Some(note);
         }
         return Err(error);
@@ -32272,12 +32278,16 @@ fn ensure_lexical_assets_for_search_admitting(
             } else {
                 "Run `cass index --json` to complete the lexical rebuild checkpoint, then retry the search."
             };
-            let next_action = start_background_lexical_repair_for_search(
-                data_dir,
-                db_path,
-                "search-checkpoint-incomplete",
-                needs_full,
-            )
+            let next_action = if allow_background_spawn {
+                start_background_lexical_repair_for_search(
+                    data_dir,
+                    db_path,
+                    "search-checkpoint-incomplete",
+                    needs_full,
+                )
+            } else {
+                None
+            }
             .unwrap_or_else(|| manual_action.to_string());
             return Err(search_robot_degraded_error(
                 "checkpoint_incomplete",
@@ -34903,6 +34913,7 @@ fn open_cli_search_setup(
             started_at,
             false,
             robot_bounded_degraded,
+            true,
         )?
     };
     let lexical_initialized = crate::search::tantivy::searchable_index_exists(index_path);

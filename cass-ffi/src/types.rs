@@ -388,12 +388,41 @@ impl CassError {
 
 impl From<anyhow::Error> for CassError {
     fn from(err: anyhow::Error) -> Self {
+        let message = format!("{err:#}");
+        if message.starts_with("maintenance-required:") {
+            return CassError::Failed {
+                code: 9,
+                kind: "maintenance-required".to_string(),
+                message,
+                hint: Some("run a full cass index rebuild to repair the lexical index.".to_string()),
+                retryable: true,
+            };
+        }
         CassError::Failed {
             code: 4,
             kind: "cass-error".to_string(),
-            message: format!("{err:#}"),
+            message,
             hint: None,
             retryable: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_maintenance_required_anyhow_error_to_dedicated_kind() {
+        let err = CassError::from(anyhow::anyhow!(
+            "maintenance-required: archive exceeds inline repair budget"
+        ));
+        assert_eq!(err.kind(), "maintenance-required");
+    }
+
+    #[test]
+    fn maps_generic_anyhow_error_to_cass_error_kind() {
+        let err = CassError::from(anyhow::anyhow!("boom"));
+        assert_eq!(err.kind(), "cass-error");
     }
 }
